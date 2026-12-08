@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"text/template/parse"
 )
 
 type (
@@ -251,8 +252,8 @@ func (r *HRender) parsePageAndLayoutIntoTemplate(tmpl *template.Template, pageNa
 
 // buildTemplate constructs a new template instance for the specified page and layout.
 //
-// If caching is enabled (`enableCache` is true), it clones a pre-loaded base template
-// (containing shared components) and parses the page/layout into the clone.
+// If caching is enabled (`enableCache` is true), it parses the page/layout into a new
+// template and copies in only the shared components it reaches from the pre-loaded base.
 // If caching is disabled, it creates a fresh template instance, parses all shared components,
 // and then parses the page/layout.
 //
@@ -283,16 +284,72 @@ func (r *HRender) buildTemplate(pageName, layoutName string) (*template.Template
 		return nil, fmt.Errorf("failed to load shared templates into base: %w", initErr)
 	}
 
-	tmpl, err := r.baseTmpl.Clone() // This is the line user wants to disable when enableCache is false
-	if err != nil {
-		return nil, fmt.Errorf("failed to clone base template: %w", err)
-	}
-
+	// Cloning baseTmpl would deep-copy every shared tree into each cached page;
+	// copying only the reachable ones keeps a page's footprint to what it uses.
+	tmpl := template.New("root").Funcs(r.funcMap)
 	if err := r.parsePageAndLayoutIntoTemplate(tmpl, pageName, layoutName); err != nil {
+		return nil, err
+	}
+	if err := r.addReachableSharedTemplates(tmpl); err != nil {
 		return nil, err
 	}
 
 	return tmpl, nil
+}
+
+// addReachableSharedTemplates copies into tmpl the shared templates it invokes,
+// directly or through other shared templates, unless tmpl already defines them.
+// Each tree is copied because html/template escapes trees in place on first use.
+func (r *HRender) addReachableSharedTemplates(tmpl *template.Template) error {
+	var pending []string
+	for _, t := range tmpl.Templates() {
+		if t.Tree != nil {
+			pending = templateRefs(t.Tree.Root, pending)
+		}
+	}
+
+	for len(pending) > 0 {
+		name := pending[len(pending)-1]
+		pending = pending[:len(pending)-1]
+
+		if t := tmpl.Lookup(name); t != nil && t.Tree != nil && !parse.IsEmptyTree(t.Tree.Root) {
+			continue
+		}
+		shared := r.baseTmpl.Lookup(name)
+		if shared == nil || shared.Tree == nil {
+			continue // Execute reports the missing template.
+		}
+
+		tree := shared.Tree.Copy()
+		if _, err := tmpl.AddParseTree(name, tree); err != nil {
+			return fmt.Errorf("failed to add shared template %q: %w", name, err)
+		}
+		pending = templateRefs(tree.Root, pending)
+	}
+
+	return nil
+}
+
+// templateRefs appends the names of the templates invoked from n.
+func templateRefs(n parse.Node, refs []string) []string {
+	switch n := n.(type) {
+	case *parse.ListNode:
+		if n == nil {
+			return refs
+		}
+		for _, c := range n.Nodes {
+			refs = templateRefs(c, refs)
+		}
+	case *parse.IfNode:
+		refs = templateRefs(n.List, templateRefs(n.ElseList, refs))
+	case *parse.RangeNode:
+		refs = templateRefs(n.List, templateRefs(n.ElseList, refs))
+	case *parse.WithNode:
+		refs = templateRefs(n.List, templateRefs(n.ElseList, refs))
+	case *parse.TemplateNode:
+		refs = append(refs, n.Name)
+	}
+	return refs
 }
 
 // parseSharedTemplatesInto scans the file system for shared templates and parses them.
@@ -354,8 +411,8 @@ func (r *HRender) loadBaseTemplate() error {
 	if err := r.parseSharedTemplatesInto(r.baseTmpl); err != nil {
 		return err
 	}
-	// html/template refuses to Clone a template that has executed, so include
-	// runs on its own copy and baseTmpl stays clonable for every new page.
+	// baseTmpl never executes, so its trees stay unescaped for the pages to copy;
+	// include runs on its own copy.
 	includeTmpl, err := r.baseTmpl.Clone()
 	if err != nil {
 		return fmt.Errorf("failed to clone base template for include: %w", err)
