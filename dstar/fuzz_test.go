@@ -25,6 +25,7 @@ func Fuzz_QuotedValue(f *testing.F) {
 		{`<b data-on:click="x = '{{ .V }}'"></b>`, `x = '`, `'`},
 		{"<b data-on:click=\"x = `{{ .V }}`\"></b>", "x = `", "`"},
 		{`<b data-style="{c: '{{ .V }}'}"></b>`, `{c: '`, `'`},
+		{`<b data-attr:src="$p || '{{ .V }}'"></b>`, `$p || '`, `'`},
 	}
 	f.Fuzz(func(t *testing.T, v string) {
 		for _, p := range pages {
@@ -105,6 +106,7 @@ func Fuzz_Template(f *testing.F) {
 		`<b data-signals="{a: {{ index .M "}}'" }}}" data-bind={{ .K }}>`,
 		`<script>'</script><b data-show="'\{{ .S }}'"><!-- {{ .S }}`,
 		`<b data-style="{c: '{{ .S }}'}" data-show="{{/* c */}}{{- .N -}}">`,
+		`<p>{{/* the <script> below */}}</p><b data-show="$k == '{{ .S }}'">`,
 	} {
 		f.Add(s)
 	}

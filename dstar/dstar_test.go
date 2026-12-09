@@ -33,6 +33,9 @@ func Test_Escaping(t *testing.T) {
 		data       any
 		want       string
 	}{
+		{"after a template comment", `<p>{{/* the <script> below */}}</p><b data-show="$k == '{{ .S }}'"></b>`, hrender.H{"S": "a' || alert(1) || '"}, `<p></p><b data-show="$k == 'a\u0027 || alert(1) || \u0027'"></b>`},
+		{"quoted URL in a url attribute", `<b data-attr:src="$p || '{{ .U }}'"></b>`, hrender.H{"U": "/img?a=1&b=2"}, `<b data-attr:src="$p || '/img?a=1&amp;b=2'"></b>`},
+		{"predefined escaper last", `<b data-init="@get('items?q={{ .Q | urlquery }}')"></b>`, hrender.H{"Q": "a&b c"}, `<b data-init="@get('items?q=a%26b&#43;c')"></b>`},
 		{"number in value position", `<b data-show="$n > {{ .N }}"></b>`, hrender.H{"N": 3}, `<b data-show="$n > 3"></b>`},
 		{"float and bool", `<b data-show="{{ .F }} && {{ .B }}"></b>`, hrender.H{"F": 0.92, "B": true}, `<b data-show="0.92 && true"></b>`},
 		{"code as code", `<b data-show="{{ .C }}"></b>`, hrender.H{"C": template.JS("$a && !$b")}, `<b data-show="$a &amp;&amp; !$b"></b>`},
@@ -145,6 +148,24 @@ func Test_DefineBlocksAreRewritten(t *testing.T) {
 	r.Use(dstar.New(dstar.Options{Strict: true}))
 	if _, err := r.RenderS("pages/p", hrender.H{"S": "x"}); err == nil || !strings.Contains(err.Error(), "components/c:2") {
 		t.Fatalf("got %v, want an error naming components/c:2", err)
+	}
+}
+
+func Test_ExtraExpressionAttributes(t *testing.T) {
+	page := `<b data-fade-down="$a == '{{ .S }}'" data-other="'{{ .S }}'"></b>`
+	r := hrender.NewHTMLRender(fstest.MapFS{"p.html": {Data: []byte(page)}}, true)
+	r.Use(dstar.New(dstar.Options{Strict: true, Expressions: []string{"fade-down"}}))
+	got, err := r.RenderS("p", hrender.H{"S": "x'y"})
+	if want := `<b data-fade-down="$a == 'x\u0027y'" data-other="'x&#39;y'"></b>`; err != nil || got != want {
+		t.Errorf("got %q, %v; want %q", got, err, want)
+	}
+}
+
+func Test_HTMLEscaperInExpressionIsALoadError(t *testing.T) {
+	r := hrender.NewHTMLRender(fstest.MapFS{"p.html": {Data: []byte("<b data-show=\"$a == '{{ .S | html }}'\"></b>")}}, true)
+	r.Use(dstar.New(dstar.Options{}))
+	if err := r.Load(); err == nil || !strings.Contains(err.Error(), "p:1") {
+		t.Errorf("got %v, want an error at p:1", err)
 	}
 }
 

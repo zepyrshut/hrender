@@ -17,8 +17,14 @@
 //     data-on:* html/template turns a string into a JS literal, and is left
 //     alone.
 //
-// Only the attributes Datastar evaluates are touched: data-bs-toggle and any
-// other data-* attribute keep html/template's escaping.
+// Only the attributes Datastar evaluates, plus Options.Expressions, are touched:
+// data-bs-toggle and any other data-* attribute keep html/template's escaping.
+//
+// The source is scanned without running JavaScript, so three cases are not
+// understood and fall back to html/template's escaping without an error: a
+// regular expression or a JS comment holding an odd quote, quotes opened in one
+// {{ if }} branch and closed in another, and a {{ template }} inside the
+// attribute, whose actions are not looked at.
 package dstar
 
 import (
@@ -29,6 +35,7 @@ import (
 	"log/slog"
 	"reflect"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,6 +55,9 @@ type Options struct {
 	// fragment cut off; false is a load error naming file:line. The URL is
 	// passed as written, relative or not.
 	Routes func(method, path string) bool
+	// Expressions names extra attributes whose value is a Datastar expression,
+	// such as those of your own Datastar plugins: "fade-down" for data-fade-down.
+	Expressions []string
 }
 
 type Plugin struct {
@@ -60,6 +70,7 @@ type Plugin struct {
 	sites    map[int]site
 	err      error
 	signals  map[string]fileSignals // by template file
+	errs     []error                // of the tree being rewritten
 }
 
 type site struct {
@@ -108,6 +119,10 @@ func (p *Plugin) Parsed(tree *parse.Tree, src string) error {
 	if tree.ParseName != p.lastFile || src != p.lastSrc {
 		p.lastFile, p.lastSrc = tree.ParseName, src
 		attrs := scanAttrs(src)
+		for i, a := range attrs {
+			base, _, _, ok := splitName(a)
+			attrs[i].extra = ok && slices.Contains(p.opts.Expressions, base)
+		}
 		p.sites = classify(tree.ParseName, src, attrs)
 		if p.signals == nil {
 			p.signals = map[string]fileSignals{}
@@ -122,7 +137,9 @@ func (p *Plugin) Parsed(tree *parse.Tree, src string) error {
 		return p.err
 	}
 	if len(p.sites) > 0 && tree.Root != nil {
+		p.errs = nil
 		p.rewrite(tree.Root)
+		return errors.Join(p.errs...)
 	}
 	return nil
 }
@@ -150,6 +167,13 @@ func (p *Plugin) rewrite(n parse.Node) {
 		if !ok || len(x.Pipe.Decl) > 0 {
 			return
 		}
+		switch lastIdent(x.Pipe) {
+		case "urlquery":
+			return // html/template requires it last, and its output has no quotes
+		case "html":
+			p.errs = append(p.errs, fmt.Errorf("%s: | html in a Datastar expression lets quotes through once the browser decodes them; drop it", s.at))
+			return
+		}
 		args := []parse.Node{parse.NewIdentifier(s.fn).SetPos(x.Pos)}
 		if s.fn != fnQuoted {
 			args = append(args, str(s.at, x.Pos))
@@ -157,6 +181,13 @@ func (p *Plugin) rewrite(n parse.Node) {
 		args = append(args, str(s.ctxt, x.Pos))
 		x.Pipe.Cmds = append(x.Pipe.Cmds, &parse.CommandNode{NodeType: parse.NodeCommand, Pos: x.Pos, Args: args})
 	}
+}
+
+func lastIdent(pipe *parse.PipeNode) string {
+	if id, ok := pipe.Cmds[len(pipe.Cmds)-1].Args[0].(*parse.IdentifierNode); ok {
+		return id.Ident
+	}
+	return ""
 }
 
 func str(s string, pos parse.Pos) *parse.StringNode {
@@ -188,9 +219,9 @@ func classify(file, src string, attrs []attr) map[int]site {
 			switch {
 			case k == name, !inString && (isWord(prev) || prev == '$' || prev == '.' || isWord(next)):
 				fn = fnIdent
-			case k == on, inString && ctxt == "css":
-				// html/template escapes these itself, as JS and as a CSS
-				// string; neither can close the JS string.
+			case k == on, inString && ctxt != "":
+				// html/template escapes these itself, as JS, as a CSS string or
+				// as a URL; none of them lets a quote through.
 				return
 			case inString:
 				fn = fnQuoted
@@ -274,7 +305,7 @@ func kindOf(a attr) kind {
 		return notDatastar
 	case base == "on" || strings.HasPrefix(base, "on-"):
 		return on
-	case exprAttrs[base]:
+	case exprAttrs[base], a.extra:
 		return expr
 	case nameAttrs[base]:
 		return name

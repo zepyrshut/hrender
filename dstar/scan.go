@@ -17,6 +17,7 @@ type attr struct {
 	pos     int    // offset of the name in the source
 	value   string // HTML-decoded value, each action replaced by hole
 	actions []int  // offset of the first token of each action in the value, -1 for comments
+	extra   bool   // named in Options.Expressions
 }
 
 // scanAttrs lists the attributes of every tag in a template source, treating
@@ -136,11 +137,12 @@ func skipAction(src string, i int) (end, first int) {
 		if k < 0 {
 			return len(src), -1
 		}
-		k = strings.Index(src[first+k:], "}}")
+		end := first + k
+		k = strings.Index(src[end:], "}}")
 		if k < 0 {
 			return len(src), -1
 		}
-		return first + k + 2, -1
+		return end + k + 2, -1
 	}
 	for k := first; k < len(src); {
 		switch src[k] {
