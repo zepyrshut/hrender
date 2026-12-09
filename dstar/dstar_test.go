@@ -173,3 +173,23 @@ func Test_Routes(t *testing.T) {
 		t.Error("the second load of the same templates passed")
 	}
 }
+
+func Test_UndeclaredSignals(t *testing.T) {
+	p := dstar.New(dstar.Options{})
+	r := hrender.NewHTMLRender(fstest.MapFS{
+		"pages/a.html": {Data: []byte("<b data-signals=\"{count: 0, 'quoted': 1, nested: {inner: 2}, _{{ .K }}Open: false}\" data-signals:user-name__ifmissing=\"''\">\n" +
+			"<input data-bind:email data-bind=\"plain\" data-ref=\"box\" data-indicator:_busy data-computed:total=\"$count * 2\">\n" +
+			"<b data-show=\"$count && $quoted && $nested.inner && $userName && $email && $plain && $box && $_busy && $total\">\n" +
+			"<b data-text=\"$missing + '$notASignal' + `${$inTemplate}` + $_{{ .K }}Open\" data-on:click=\"$fromServer = 1\" data-bs-x=\"$ignored\">")},
+		"pages/b.html": {Data: []byte("<b data-show=\"$missing\" data-text=\"{{ .X }}\">")},
+		"pages/c.html": {Data: []byte("<b data-signals:snake_x__case.snake data-signals:keep-me__case.kebab>\n<b data-show=\"$snake_x || $keep\">")},
+	}, true)
+	r.Use(p)
+	if err := r.Load(); err != nil {
+		t.Fatal(err)
+	}
+	want := []dstar.SignalUse{{"fromServer", "pages/a:4"}, {"inTemplate", "pages/a:4"}, {"keep", "pages/c:2"}, {"missing", "pages/a:4"}}
+	if got := p.UndeclaredSignals(); !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}

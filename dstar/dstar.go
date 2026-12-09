@@ -59,6 +59,7 @@ type Plugin struct {
 	lastSrc  string
 	sites    map[int]site
 	err      error
+	signals  map[string]fileSignals // by template file
 }
 
 type site struct {
@@ -108,6 +109,10 @@ func (p *Plugin) Parsed(tree *parse.Tree, src string) error {
 		p.lastFile, p.lastSrc = tree.ParseName, src
 		attrs := scanAttrs(src)
 		p.sites = classify(tree.ParseName, src, attrs)
+		if p.signals == nil {
+			p.signals = map[string]fileSignals{}
+		}
+		p.signals[tree.ParseName] = scanSignals(tree.ParseName, src, attrs)
 		p.err = nil
 		if p.opts.Routes != nil {
 			p.err = checkRoutes(p.opts.Routes, tree.ParseName, src, attrs)

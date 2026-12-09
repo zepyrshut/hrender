@@ -116,10 +116,12 @@ func Fuzz_Template(f *testing.F) {
 			return
 		}
 		r := hrender.NewHTMLRender(fsys, true)
-		r.Use(dstar.New(dstar.Options{Report: func(string, error) {}, Routes: func(string, string) bool { return true }}))
+		p := dstar.New(dstar.Options{Report: func(string, error) {}, Routes: func(string, string) bool { return true }})
+		r.Use(p)
 		if err := r.Load(); err != nil {
 			t.Fatalf("loads without the plugin, not with it: %v", err)
 		}
 		_, _ = r.RenderS("p", data)
+		_ = p.UndeclaredSignals()
 	})
 }
