@@ -3,32 +3,41 @@ package hrender
 import (
 	"bytes"
 	"fmt"
+	"hash/fnv"
 	"html/template"
 	"io/fs"
-	"log/slog"
 	"maps"
 	"net/http"
-	"path/filepath"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"text/template/parse"
 )
 
 type (
 	H map[string]any
 
+	// Plugin extends HRender at parse time. Funcs are added to the template
+	// functions before parsing. Parsed sees every template tree right after it
+	// is parsed, with the source of its file (node positions are offsets into
+	// src), and may rewrite the tree or reject it with an error.
+	Plugin interface {
+		Funcs() template.FuncMap
+		Parsed(tree *parse.Tree, src string) error
+	}
+
 	HRender struct {
-		fs          fs.FS
-		enableCache bool
-		funcMap     template.FuncMap
-		cache       map[string]*template.Template
-		cacheMu     sync.RWMutex
-		baseTmpl    *template.Template
-		includeTmpl *template.Template
-		baseOnce    sync.Once
-		baseErr     error
+		fs      fs.FS
+		reload  bool
+		funcMap template.FuncMap
+		plugins []Plugin
+
+		set    atomic.Pointer[template.Template]
+		loadMu sync.Mutex
+		stamp  uint64 // fingerprint of the files behind set, in reload mode
 	}
 )
 
@@ -37,420 +46,242 @@ const (
 	ContentTextHTMLUTF8 string = "text/html; charset=utf-8"
 )
 
-// NewHTMLRender initializes a new HRender instance, setting up the template engine.
-// It configures the file system to load templates from, enables or disables caching,
-// and registers a default "dict" function for template use.
+// embedMark is what {{ embed }} prints in a layout; the page replaces it.
+const embedMark template.HTML = "\x00hrender:embed\x00"
+
+// NewHTMLRender creates a renderer for the templates in fileSystem.
 //
-// fileSystem: The `fs.FS` implementation from which templates will be loaded (e.g., `embed.FS` or `os.DirFS`).
-// enableCache: If `true`, compiled templates will be stored in an in-memory cache for faster retrieval on subsequent renders.
+// Every .html and .gohtml file is a template named after its path without the
+// extension ("fragments/inventory/items-rows"), so there is no need for
+// {{ define }}. Pages, layouts, components and fragments live in one set,
+// parsed once, by Load or on the first render.
+//
+// enableCache: if false, the set is parsed again whenever a template file
+// changes (size or modification time), so templates can be edited without
+// restarting the program.
 func NewHTMLRender(fileSystem fs.FS, enableCache bool) *HRender {
-	r := &HRender{
-		fs:          fileSystem,
-		enableCache: enableCache,
-		cache:       make(map[string]*template.Template),
+	return &HRender{
+		fs:     fileSystem,
+		reload: !enableCache,
+		funcMap: template.FuncMap{
+			"dict":  Dict,
+			"list":  List,
+			"merge": Merge,
+			"attrs": Attrs,
+		},
 	}
-
-	r.funcMap = template.FuncMap{
-		"dict":    Dict,
-		"list":    List,
-		"merge":   Merge,
-		"include": r.Include,
-		"attrs":   Attrs,
-	}
-
-	return r
 }
 
-// AddFunc registers a custom function with the template's FuncMap.
-// This method must be called before any templates are rendered for the function
-// to be available within the templates.
-//
-// name: The name by which the function will be called within the template.
-// fn: The Go function to be registered. Its signature must be compatible with `html/template` expectations.
+// AddFunc registers a template function. Call it before Load or the first render.
 func (r *HRender) AddFunc(name string, fn any) {
 	r.funcMap[name] = fn
 }
 
-// RenderW executes the specified template (pageName) with the provided data and writes the
-// resulting HTML to the `http.ResponseWriter`. It can optionally apply a layout template.
+// Use adds a plugin. Call it before Load or the first render.
+func (r *HRender) Use(p Plugin) {
+	r.plugins = append(r.plugins, p)
+}
+
+// Load parses every template, so a broken template is a startup error instead
+// of a failure on the first request that needs it.
+func (r *HRender) Load() error {
+	r.loadMu.Lock()
+	defer r.loadMu.Unlock()
+	return r.loadLocked()
+}
+
+// RenderW renders pageName, wrapped in the layout if one is given, and writes it
+// to w with the status. Nothing is written if rendering fails.
 //
-// This function handles template compilation (with caching if enabled) and execution,
-// ensuring that any errors during execution do not result in partial responses.
-//
-// w: The `http.ResponseWriter` to which the rendered HTML will be written.
-// status: The `http status` to write header in r.execute.
-// pageName: The base name of the page template to render (e.g., "pages/login.html").
-// data: A map of data (`H`) to be passed into the template for dynamic content generation.
-// layoutName: (Optional) The name of the layout template to wrap the page content (e.g., "layouts/base.html").
-//
-//	The page content will be embedded where `{{ embed }}` or `{{embed}}` is found in the layout.
+// The layout prints the page where it says {{ embed }}.
 func (r *HRender) RenderW(w http.ResponseWriter, status int, pageName string, data any, layoutName ...string) error {
-	tmpl, err := r.getTemplateInstance(pageName, layoutName...)
-	if err != nil {
+	var buf bytes.Buffer
+	if err := r.render(&buf, pageName, data, layoutName); err != nil {
 		return err
 	}
-
-	return r.execute(w, status, tmpl, data)
-}
-
-// RenderS executes the specified template (pageName) with the provided data and
-// returns the resulting HTML as a string. It can optionally apply a layout template.
-//
-// This function is useful for scenarios where the rendered HTML needs to be further processed,
-// sent as part of an SSE stream, or returned as a plain string rather than directly written
-// to an `http.ResponseWriter`.
-//
-// pageName: The base name of the page template to render (e.g., "pages/login.html").
-// data: A map of data (`H`) to be passed into the template for dynamic content generation.
-// layoutName: (Optional) The name of the layout template to wrap the page content (e.g., "layouts/base.html").
-//
-//	The page content will be embedded where `{{ embed }}` or `{{embed}}` is found in the layout.
-//
-// Returns:
-//
-//	A string containing the rendered HTML.
-//	An error if template compilation or execution fails.
-func (r *HRender) RenderS(pageName string, data any, layoutName ...string) (string, error) {
-	tmpl, err := r.getTemplateInstance(pageName, layoutName...)
-	if err != nil {
-		return "", err
-	}
-
-	var buf bytes.Buffer
-
-	if err := tmpl.Execute(&buf, data); err != nil {
-		return "", err
-	}
-
-	return buf.String(), nil
-}
-
-// getTemplateInstance retrieves a compiled template. It first checks if the template
-// is available in the cache (if caching is enabled). If not found or caching is disabled,
-// it proceeds to build the template by combining the page and optional layout, and
-// parsing all associated fragments. If caching is enabled, the newly built template
-// is stored in the cache before being returned.
-//
-// pageName: The name of the main page template.
-// layoutName: (Optional) The name of the layout template.
-//
-// Returns:
-//
-//	A pointer to `template.Template` instance ready for execution.
-//	An error if template files cannot be read or parsing fails.
-func (r *HRender) getTemplateInstance(pageName string, layoutName ...string) (*template.Template, error) {
-	if !strings.HasSuffix(pageName, ".html") {
-		pageName += ".html"
-	}
-
-	if len(layoutName) > 1 {
-		return nil, fmt.Errorf("render %s: one layout at most, got %d", pageName, len(layoutName))
-	}
-	var layout string
-	if len(layoutName) > 0 && layoutName[0] != "" {
-		layout = layoutName[0]
-		if !strings.HasSuffix(layout, ".html") {
-			layout += ".html"
-		}
-	}
-
-	cacheKey := pageName
-	if layout != "" {
-		cacheKey = layout + "::" + pageName
-	}
-
-	var tmpl *template.Template
-	var err error
-
-	if r.enableCache {
-		r.cacheMu.RLock()
-		cachedTmpl, ok := r.cache[cacheKey]
-		r.cacheMu.RUnlock()
-		if ok {
-			return cachedTmpl, nil // Retorna si está en caché
-		}
-
-		r.cacheMu.Lock()
-		defer r.cacheMu.Unlock()
-		if cachedTmpl, ok = r.cache[cacheKey]; ok {
-			return cachedTmpl, nil
-		}
-
-		tmpl, err = r.buildTemplate(pageName, layout)
-		if err != nil {
-			return nil, err
-		}
-
-		r.cache[cacheKey] = tmpl
-		slog.Debug("template compiled and cached", "key", cacheKey)
-		return tmpl, nil
-
-	} else {
-		return r.buildTemplate(pageName, layout)
-	}
-}
-
-// execute renders the provided template with data into an internal buffer.
-// If successful, it writes the buffer's content to the `http.ResponseWriter`.
-// This prevents partial HTTP responses in case of template execution errors.
-//
-// w: The `http.ResponseWriter` to write the rendered content to.
-// status: The `http status` to to write headers to.
-// tmpl: The `*template.Template` instance to execute.
-// data: The data map (`H`) to pass to the template.
-//
-// Returns:
-//
-//	An error if template execution or writing to the response writer fails.
-func (r *HRender) execute(w http.ResponseWriter, status int, tmpl *template.Template, data any) error {
-	var buf bytes.Buffer
-
-	if err := tmpl.Execute(&buf, data); err != nil {
-		return err // Si falla, NO hemos tocado 'w'. Podemos mandar un 500 arriba.
-	}
-
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set(ContentType, ContentTextHTMLUTF8)
 	w.WriteHeader(status)
-
 	_, err := buf.WriteTo(w)
 	return err
 }
 
-// parsePageAndLayoutIntoTemplate reads the page and optional layout content and parses them
-// into the provided template instance.
-//
-// This helper function abstracts the file reading and template parsing logic for pages and layouts.
-//
-// tmpl: The target `*template.Template` instance where the content will be parsed.
-// pageName: The filename of the page template.
-// layoutName: The filename of the layout template (can be empty).
-//
-// Returns:
-//
-//	An error if reading the files or parsing the content fails.
-func (r *HRender) parsePageAndLayoutIntoTemplate(tmpl *template.Template, pageName, layoutName string) error {
-	pageContent, err := fs.ReadFile(r.fs, pageName)
+// RenderS is RenderW returning the HTML as a string, e.g. to send it over SSE.
+func (r *HRender) RenderS(pageName string, data any, layoutName ...string) (string, error) {
+	var buf bytes.Buffer
+	if err := r.render(&buf, pageName, data, layoutName); err != nil {
+		return "", err
+	}
+	return buf.String(), nil
+}
+
+// Include renders a template by name; templates call it as include, for names
+// computed at runtime: {{ include (printf "components/icons/%s" .icon) nil }}.
+func (r *HRender) Include(name string, data any) (template.HTML, error) {
+	set, err := r.templates()
 	if err != nil {
-		return fmt.Errorf("page not found: %w", err)
+		return "", err
 	}
-
-	var finalContent string
-
-	if layoutName != "" {
-		layoutBytes, err := fs.ReadFile(r.fs, layoutName)
-		if err != nil {
-			return fmt.Errorf("layout not found: %w", err)
-		}
-
-		layoutStr := string(layoutBytes)
-		layoutStr = strings.ReplaceAll(layoutStr, "{{ embed }}", string(pageContent))
-		layoutStr = strings.ReplaceAll(layoutStr, "{{embed}}", string(pageContent))
-
-		finalContent = layoutStr
-	} else {
-		finalContent = string(pageContent)
-	}
-
-	if _, err := tmpl.Parse(finalContent); err != nil {
-		return fmt.Errorf("error parsing main content: %w", err)
-	}
-	return nil
+	return include(set, name, data)
 }
 
-// buildTemplate constructs a new template instance for the specified page and layout.
-//
-// If caching is enabled (`enableCache` is true), it parses the page/layout into a new
-// template and copies in only the shared components it reaches from the pre-loaded base.
-// If caching is disabled, it creates a fresh template instance, parses all shared components,
-// and then parses the page/layout.
-//
-// pageName: The filename of the page template.
-// layoutName: The filename of the layout template.
-//
-// Returns:
-//
-//	A pointer to the constructed `*template.Template`.
-//	An error if any part of the template loading or parsing fails.
-func (r *HRender) buildTemplate(pageName, layoutName string) (*template.Template, error) {
-	if !r.enableCache {
-		tmpl := template.New("root").Funcs(r.funcMap)
-		if err := r.parseSharedTemplatesInto(tmpl); err != nil {
-			return nil, fmt.Errorf("failed to parse shared templates for non-cached template: %w", err)
-		}
-		if err := r.parsePageAndLayoutIntoTemplate(tmpl, pageName, layoutName); err != nil {
-			return nil, err
-		}
-		return tmpl, nil
+func include(set *template.Template, name string, data any) (template.HTML, error) {
+	var buf bytes.Buffer
+	if err := set.ExecuteTemplate(&buf, templateName(name), data); err != nil {
+		return "", fmt.Errorf("include %s: %w", name, err)
 	}
-
-	r.baseOnce.Do(func() { r.baseErr = r.loadBaseTemplate() })
-	if r.baseErr != nil {
-		return nil, fmt.Errorf("failed to load shared templates into base: %w", r.baseErr)
-	}
-
-	// Cloning baseTmpl would deep-copy every shared tree into each cached page;
-	// copying only the reachable ones keeps a page's footprint to what it uses.
-	tmpl := template.New("root").Funcs(r.funcMap)
-	if err := r.parsePageAndLayoutIntoTemplate(tmpl, pageName, layoutName); err != nil {
-		return nil, err
-	}
-	if err := r.addReachableSharedTemplates(tmpl); err != nil {
-		return nil, err
-	}
-
-	return tmpl, nil
+	return template.HTML(buf.String()), nil
 }
 
-// addReachableSharedTemplates copies into tmpl the shared templates it invokes,
-// directly or through other shared templates, unless tmpl already defines them.
-// Each tree is copied because html/template escapes trees in place on first use.
-func (r *HRender) addReachableSharedTemplates(tmpl *template.Template) error {
-	var pending []string
-	for _, t := range tmpl.Templates() {
-		if t.Tree != nil {
-			pending = templateRefs(t.Tree.Root, pending)
-		}
+func (r *HRender) render(buf *bytes.Buffer, pageName string, data any, layouts []string) error {
+	if len(layouts) > 1 {
+		return fmt.Errorf("render %s: one layout at most, got %d", pageName, len(layouts))
 	}
-
-	for len(pending) > 0 {
-		name := pending[len(pending)-1]
-		pending = pending[:len(pending)-1]
-
-		if t := tmpl.Lookup(name); t != nil && t.Tree != nil && !parse.IsEmptyTree(t.Tree.Root) {
-			continue
-		}
-		shared := r.baseTmpl.Lookup(name)
-		if shared == nil || shared.Tree == nil {
-			continue // Execute reports the missing template.
-		}
-
-		tree := shared.Tree.Copy()
-		if _, err := tmpl.AddParseTree(name, tree); err != nil {
-			return fmt.Errorf("failed to add shared template %q: %w", name, err)
-		}
-		pending = templateRefs(tree.Root, pending)
-	}
-
-	return nil
-}
-
-// templateRefs appends the names of the templates invoked from n.
-func templateRefs(n parse.Node, refs []string) []string {
-	switch n := n.(type) {
-	case *parse.ListNode:
-		if n == nil {
-			return refs
-		}
-		for _, c := range n.Nodes {
-			refs = templateRefs(c, refs)
-		}
-	case *parse.IfNode:
-		refs = templateRefs(n.List, templateRefs(n.ElseList, refs))
-	case *parse.RangeNode:
-		refs = templateRefs(n.List, templateRefs(n.ElseList, refs))
-	case *parse.WithNode:
-		refs = templateRefs(n.List, templateRefs(n.ElseList, refs))
-	case *parse.TemplateNode:
-		refs = append(refs, n.Name)
-	}
-	return refs
-}
-
-// parseSharedTemplatesInto scans the file system for shared templates and parses them.
-//
-// It looks for templates in "components/" and "fragments/" directories and parses them
-// into the provided template instance.
-//
-// tmpl: The `*template.Template` instance to populate with shared templates.
-//
-// Returns:
-//
-//	An error if walking the directory or parsing a template fails.
-func (r *HRender) parseSharedTemplatesInto(tmpl *template.Template) error {
-	err := fs.WalkDir(r.fs, ".", func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		if !strings.HasSuffix(path, ".html") && !strings.HasSuffix(path, ".gohtml") {
-			return nil
-		}
-
-		pathSlash := filepath.ToSlash(path)
-		if !strings.HasPrefix(pathSlash, "components/") && !strings.HasPrefix(pathSlash, "fragments/") {
-			return nil
-		}
-
-		content, err := fs.ReadFile(r.fs, path)
-		if err != nil {
-			return err
-		}
-
-		name := pathSlash
-		name = strings.TrimSuffix(name, filepath.Ext(name))
-
-		_, err = tmpl.New(name).Parse(string(content))
+	set, err := r.templates()
+	if err != nil {
 		return err
+	}
+	if err := set.ExecuteTemplate(buf, templateName(pageName), data); err != nil {
+		return err
+	}
+	if bytes.Contains(buf.Bytes(), []byte(embedMark)) {
+		return fmt.Errorf("render %s: {{ embed }} outside a layout", pageName)
+	}
+	if len(layouts) == 0 || layouts[0] == "" {
+		return nil
+	}
+
+	var out bytes.Buffer
+	if err := set.ExecuteTemplate(&out, templateName(layouts[0]), data); err != nil {
+		return err
+	}
+	before, after, ok := bytes.Cut(out.Bytes(), []byte(embedMark))
+	if !ok || bytes.Contains(after, []byte(embedMark)) {
+		return fmt.Errorf("layout %s: {{ embed }} must appear once, in HTML text", layouts[0])
+	}
+	page := slices.Clone(buf.Bytes())
+	buf.Reset()
+	buf.Write(before)
+	buf.Write(page)
+	buf.Write(after)
+	return nil
+}
+
+// templates returns the parsed set, parsing it first if needed. In reload mode
+// it parses again when the files have changed since the last parse.
+func (r *HRender) templates() (*template.Template, error) {
+	if set := r.set.Load(); set != nil && !r.reload {
+		return set, nil
+	}
+	r.loadMu.Lock()
+	defer r.loadMu.Unlock()
+	if !r.reload {
+		if r.set.Load() == nil {
+			if err := r.loadLocked(); err != nil {
+				return nil, err
+			}
+		}
+		return r.set.Load(), nil
+	}
+	stamp, err := r.fingerprint()
+	if err != nil {
+		return nil, err
+	}
+	if set := r.set.Load(); set != nil && stamp == r.stamp {
+		return set, nil
+	}
+	if err := r.loadLocked(); err != nil {
+		return nil, err
+	}
+	r.stamp = stamp
+	return r.set.Load(), nil
+}
+
+func (r *HRender) loadLocked() error {
+	set, err := r.parseAll()
+	if err != nil {
+		return err
+	}
+	r.set.Store(set)
+	return nil
+}
+
+// parseAll parses every template file into one set. Each file is parsed on its
+// own first, so two files defining the same template name is an error instead
+// of the last one silently winning.
+func (r *HRender) parseAll() (*template.Template, error) {
+	var set *template.Template
+	funcs := maps.Clone(r.funcMap)
+	for _, p := range r.plugins {
+		maps.Copy(funcs, p.Funcs())
+	}
+	funcs["embed"] = func() template.HTML { return embedMark }
+	funcs["include"] = func(name string, data any) (template.HTML, error) { return include(set, name, data) }
+	set = template.New("").Funcs(funcs)
+
+	definedIn := map[string]string{}
+	err := fs.WalkDir(r.fs, ".", func(file string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !isTemplate(file) {
+			return err
+		}
+		src, err := fs.ReadFile(r.fs, file)
+		if err != nil {
+			return err
+		}
+		parsed, err := template.New(templateName(file)).Funcs(funcs).Parse(string(src))
+		if err != nil {
+			return err
+		}
+		for _, t := range parsed.Templates() {
+			if t.Tree == nil {
+				continue
+			}
+			if prev, ok := definedIn[t.Name()]; ok {
+				return fmt.Errorf("template %q is defined in %s and in %s", t.Name(), prev, file)
+			}
+			definedIn[t.Name()] = file
+			for _, p := range r.plugins {
+				if err := p.Parsed(t.Tree, string(src)); err != nil {
+					return err
+				}
+			}
+			if _, err := set.AddParseTree(t.Name(), t.Tree); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 	if err != nil {
-		return fmt.Errorf("error loading shared templates: %w", err)
+		return nil, fmt.Errorf("loading templates: %w", err)
 	}
-
-	return nil
+	return set, nil
 }
 
-// loadBaseTemplate initializes the base template with shared components.
-//
-// It creates a new "root" template, registers the function map, and populates it
-// with all shared templates found in the file system. This is typically used
-// to initialize the cached base template.
-//
-// Returns:
-//
-//	An error if loading the shared templates fails.
-func (r *HRender) loadBaseTemplate() error {
-	r.baseTmpl = template.New("root").Funcs(r.funcMap)
-	if err := r.parseSharedTemplatesInto(r.baseTmpl); err != nil {
-		return err
-	}
-	// baseTmpl never executes, so its trees stay unescaped for the pages to copy;
-	// include runs on its own copy.
-	includeTmpl, err := r.baseTmpl.Clone()
-	if err != nil {
-		return fmt.Errorf("failed to clone base template for include: %w", err)
-	}
-	r.includeTmpl = includeTmpl
-	return nil
+// fingerprint hashes the name, size and modification time of every template file.
+func (r *HRender) fingerprint() (uint64, error) {
+	h := fnv.New64a()
+	err := fs.WalkDir(r.fs, ".", func(file string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !isTemplate(file) {
+			return err
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(h, "%s\x00%d\x00%d\x00", file, info.Size(), info.ModTime().UnixNano())
+		return nil
+	})
+	return h.Sum64(), err
 }
 
-func (r *HRender) Include(name string, data any) (template.HTML, error) {
-	var buf bytes.Buffer
-	var err error
+func isTemplate(file string) bool {
+	return strings.HasSuffix(file, ".html") || strings.HasSuffix(file, ".gohtml")
+}
 
-	if r.enableCache {
-		r.baseOnce.Do(func() { r.baseErr = r.loadBaseTemplate() })
-		if r.baseErr != nil {
-			return "", fmt.Errorf("failed to load shared templates into base: %w", r.baseErr)
-		}
-
-		err = r.includeTmpl.ExecuteTemplate(&buf, name, data)
-	} else {
-		t := template.New("temp_include").Funcs(r.funcMap)
-
-		if parseErr := r.parseSharedTemplatesInto(t); parseErr != nil {
-			return "", fmt.Errorf("failed to parse shared templates for include: %w", parseErr)
-		}
-
-		err = t.ExecuteTemplate(&buf, name, data)
+func templateName(file string) string {
+	if ext := path.Ext(file); ext == ".html" || ext == ".gohtml" {
+		return strings.TrimSuffix(file, ext)
 	}
-
-	if err != nil {
-		return "", fmt.Errorf("include error (%s): %w", name, err)
-	}
-
-	return template.HTML(buf.String()), nil
+	return file
 }
 
 func List(values ...any) []any {
@@ -459,21 +290,14 @@ func List(values ...any) []any {
 
 func Merge(base any, overlays ...map[string]any) map[string]any {
 	out := make(map[string]any)
-
-	if baseMap, ok := base.(map[string]any); ok {
-		for k, v := range baseMap {
-			out[k] = v
-		}
-	} else if baseH, ok := base.(H); ok { // Soporte para tu tipo H
-		for k, v := range baseH {
-			out[k] = v
-		}
+	switch b := base.(type) {
+	case map[string]any:
+		maps.Copy(out, b)
+	case H:
+		maps.Copy(out, b)
 	}
-
 	for _, overlay := range overlays {
-		for k, v := range overlay {
-			out[k] = v
-		}
+		maps.Copy(out, overlay)
 	}
 	return out
 }

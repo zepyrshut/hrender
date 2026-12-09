@@ -1,9 +1,7 @@
 package hrender
 
 import (
-	"bytes"
 	"html/template"
-	"log/slog"
 	"net/http/httptest"
 	"reflect"
 	"strings"
@@ -179,62 +177,6 @@ func Test_RenderS(t *testing.T) {
 	}
 }
 
-func Test_SharedTemplatesIsolation(t *testing.T) {
-	// This test ensures that ONLY components/ and fragments/ are loaded into the base template
-	mockFS := fstest.MapFS{
-		"pages/home.html": {
-			Data: []byte(`
-				{{ template "components/btn" . }}
-				{{ template "fragments/tbl" . }}
-				{{ template "other/ignored" . }}
-			`),
-		},
-		"components/btn.html": {
-			Data: []byte(`[BUTTON]`),
-		},
-		"fragments/tbl.html": {
-			Data: []byte(`[TABLE]`),
-		},
-		"other/ignored.html": {
-			Data: []byte(`[IGNORED]`),
-		},
-	}
-
-	r := NewHTMLRender(mockFS, false)
-
-	// Attempt to render home. It should fail because "other/ignored" is not available in the base template,
-	// and "pages/home.html" only tries to invoke it, it doesn't define it.
-	err := r.RenderW(httptest.NewRecorder(), 200, "pages/home.html", nil)
-	if err == nil {
-		t.Fatal("expected error due to missing 'other/ignored' template, but got nil")
-	}
-
-	// Now a valid test case checking correct loading of components and fragments
-	mockFSValid := fstest.MapFS{
-		"pages/valid.html": {
-			Data: []byte(`{{ template "components/btn" . }} - {{ template "fragments/tbl" . }}`),
-		},
-		"components/btn.html": {
-			Data: []byte(`[BUTTON]`),
-		},
-		"fragments/tbl.html": {
-			Data: []byte(`[TABLE]`),
-		},
-	}
-
-	r2 := NewHTMLRender(mockFSValid, false)
-	rec := httptest.NewRecorder()
-	err = r2.RenderW(rec, 200, "pages/valid.html", nil)
-	if err != nil {
-		t.Fatalf("unexpected error rendering valid templates: %v", err)
-	}
-
-	expected := "[BUTTON] - [TABLE]"
-	if got := rec.Body.String(); got != expected {
-		t.Errorf("expected %q, got %q", expected, got)
-	}
-}
-
 func Test_Dict(t *testing.T) {
 	got, err := Dict("key", "value", "age", 15)
 	if err != nil {
@@ -242,53 +184,6 @@ func Test_Dict(t *testing.T) {
 	}
 	if want := map[string]any{"key": "value", "age": 15}; !reflect.DeepEqual(got, want) {
 		t.Errorf("expected %v, got %v", want, got)
-	}
-}
-
-func Test_Cache(t *testing.T) {
-	mockFS := fstest.MapFS{
-		"index.html": {
-			Data: []byte(`<h1>Hello Cached World</h1>`),
-		},
-		"main-layout.html": {
-			Data: []byte(`<main>{{ embed }}</main>`),
-		},
-	}
-
-	var buf bytes.Buffer
-	originalLogger := slog.Default()
-	slog.SetDefault(slog.New(slog.NewTextHandler(&buf, &slog.HandlerOptions{Level: slog.LevelDebug})))
-	defer slog.SetDefault(originalLogger)
-
-	r := NewHTMLRender(mockFS, true)
-
-	rec1 := httptest.NewRecorder()
-	err1 := r.RenderW(rec1, 200, "index.html", nil, "main-layout.html")
-	if err1 != nil {
-		t.Errorf("unexpected error: %v", err1)
-	}
-	expected := "<main><h1>Hello Cached World</h1></main>"
-	if got := strings.TrimSpace(rec1.Body.String()); got != expected {
-		t.Errorf("expected body %q, got %q", expected, got)
-	}
-
-	if !strings.Contains(buf.String(), "template compiled and cached") {
-		t.Error("expected 'template compiled and cached' message on first render")
-	}
-
-	buf.Reset()
-
-	rec2 := httptest.NewRecorder()
-	err2 := r.RenderW(rec2, 200, "index.html", nil, "main-layout.html")
-	if err2 != nil {
-		t.Errorf("unexpected error: %v", err2)
-	}
-	if got := strings.TrimSpace(rec2.Body.String()); got != expected {
-		t.Errorf("expected body %q, got %q", expected, got)
-	}
-
-	if strings.Contains(buf.String(), "template compiled and cached") {
-		t.Error("did not expect 'template compiled and cached' message on second render")
 	}
 }
 
@@ -309,37 +204,5 @@ func Test_IncludeWithCacheKeepsBaseClonable(t *testing.T) {
 	}
 	if got != "<p>other</p>" {
 		t.Errorf("got %q, want %q", got, "<p>other</p>")
-	}
-}
-
-func Test_CachedPageHoldsOnlyReachableTemplates(t *testing.T) {
-	mockFS := fstest.MapFS{
-		"layout.html":            {Data: []byte(`<body>{{ embed }}{{ template "components/footer" . }}</body>`)},
-		"pages/a.html":           {Data: []byte(`{{ template "fragments/card" . }}`)},
-		"pages/b.html":           {Data: []byte(`<a href="{{ template "fragments/attr" . }}">b</a>`)},
-		"fragments/card.html":    {Data: []byte(`[{{ template "components/icon" . }}{{ template "inner" . }}]{{ define "inner" }}in{{ end }}`)},
-		"fragments/attr.html":    {Data: []byte(`/x?{{ . }}`)},
-		"components/icon.html":   {Data: []byte(`<i></i>`)},
-		"components/footer.html": {Data: []byte(`<footer></footer>`)},
-		"fragments/unused.html":  {Data: []byte(`unused`)},
-	}
-	r := NewHTMLRender(mockFS, true)
-
-	got, err := r.RenderS("pages/a", nil, "layout")
-	if err != nil {
-		t.Fatalf("rendering a: %v", err)
-	}
-	if want := "<body>[<i></i>in]<footer></footer></body>"; got != want {
-		t.Errorf("a: got %q, want %q", got, want)
-	}
-	if _, err := r.RenderS("pages/b", "q", "layout"); err != nil {
-		t.Fatalf("rendering b: %v", err)
-	}
-
-	a := r.cache["layout.html::pages/a.html"]
-	for _, name := range []string{"fragments/unused", "fragments/attr"} {
-		if a.Lookup(name) != nil {
-			t.Errorf("page a holds %s, which it never references", name)
-		}
 	}
 }
