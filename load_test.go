@@ -155,3 +155,53 @@ func Test_ConcurrentRenders(t *testing.T) {
 		wg.Wait()
 	}
 }
+
+func Test_EscapingDoesNotDependOnRenderOrder(t *testing.T) {
+	mockFS := fstest.MapFS{
+		"x.html": {Data: []byte(`save({{ . }})`)},
+		"p.html": {Data: []byte(`<b data-on:click="{{ template "x" . }}"></b>`)},
+	}
+	v := `" onmouseover=alert(1) x="`
+	want, err := NewHTMLRender(mockFS, true).RenderS("p", v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := NewHTMLRender(mockFS, true)
+	if _, err := r.RenderS("x", v); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := r.RenderS("p", v); got != want {
+		t.Errorf("after rendering x alone, p is %q; alone it is %q", got, want)
+	}
+}
+
+func Test_LoadReportsEscapingErrors(t *testing.T) {
+	mockFS := fstest.MapFS{"fragments/open.html": {Data: []byte(`<a href="{{ . }}`)}}
+	if err := NewHTMLRender(mockFS, true).Load(); err == nil {
+		t.Error("a template ending inside an attribute loaded")
+	}
+}
+
+func Test_ReloadModeLoadKeepsFingerprint(t *testing.T) {
+	mockFS := fstest.MapFS{"p.html": {Data: []byte(`p`)}}
+	r := NewHTMLRender(mockFS, false)
+	if err := r.Load(); err != nil {
+		t.Fatal(err)
+	}
+	set := r.set.Load()
+	if _, err := r.RenderS("p", nil); err != nil {
+		t.Fatal(err)
+	}
+	if r.set.Load() != set {
+		t.Error("the first render after Load parsed the templates again")
+	}
+}
+
+func Test_PluginFuncsCannotShadowFuncs(t *testing.T) {
+	r := NewHTMLRender(fstest.MapFS{"p.html": {Data: []byte(`p`)}}, true)
+	r.AddFunc("_upper", strings.ToLower)
+	r.Use(&upperPlugin{})
+	if err := r.Load(); err == nil || !strings.Contains(err.Error(), "_upper") {
+		t.Errorf("got %v, want an error about _upper", err)
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"html/template"
+	"io"
 	"io/fs"
 	"maps"
 	"net/http"
@@ -87,7 +88,18 @@ func (r *HRender) Use(p Plugin) {
 func (r *HRender) Load() error {
 	r.loadMu.Lock()
 	defer r.loadMu.Unlock()
-	return r.loadLocked()
+	if !r.reload {
+		return r.loadLocked()
+	}
+	stamp, err := r.fingerprint()
+	if err != nil {
+		return err
+	}
+	if err := r.loadLocked(); err != nil {
+		return err
+	}
+	r.stamp = stamp
+	return nil
 }
 
 // RenderW renders pageName, wrapped in the layout if one is given, and writes it
@@ -212,7 +224,12 @@ func (r *HRender) parseAll() (*template.Template, error) {
 	var set *template.Template
 	funcs := maps.Clone(r.funcMap)
 	for _, p := range r.plugins {
-		maps.Copy(funcs, p.Funcs())
+		for name, fn := range p.Funcs() {
+			if _, ok := funcs[name]; ok {
+				return nil, fmt.Errorf("loading templates: plugin function %q is already defined", name)
+			}
+			funcs[name] = fn
+		}
 	}
 	funcs["embed"] = func() template.HTML { return embedMark }
 	funcs["include"] = func(name string, data any) (template.HTML, error) { return include(set, name, data) }
@@ -251,6 +268,22 @@ func (r *HRender) parseAll() (*template.Template, error) {
 		return nil
 	})
 	if err != nil {
+		return nil, fmt.Errorf("loading templates: %w", err)
+	}
+
+	// html/template escapes each tree in place the first time it runs, and a
+	// later caller in another context would derive its copy from the escaped
+	// tree. Escaping every template in one pass makes the result independent
+	// of which page renders first.
+	var all strings.Builder
+	for _, name := range slices.Sorted(maps.Keys(definedIn)) {
+		fmt.Fprintf(&all, "{{ if false }}{{ template %q . }}{{ end }}", name)
+	}
+	root, err := set.New("hrender:all").Parse(all.String())
+	if err != nil {
+		return nil, fmt.Errorf("loading templates: %w", err)
+	}
+	if err := root.Execute(io.Discard, nil); err != nil {
 		return nil, fmt.Errorf("loading templates: %w", err)
 	}
 	return set, nil
