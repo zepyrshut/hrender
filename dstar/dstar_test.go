@@ -3,6 +3,7 @@ package dstar_test
 import (
 	"errors"
 	"html/template"
+	"slices"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -144,5 +145,31 @@ func Test_DefineBlocksAreRewritten(t *testing.T) {
 	r.Use(dstar.New(dstar.Options{Strict: true}))
 	if _, err := r.RenderS("pages/p", hrender.H{"S": "x"}); err == nil || !strings.Contains(err.Error(), "components/c:2") {
 		t.Fatalf("got %v, want an error naming components/c:2", err)
+	}
+}
+
+func Test_Routes(t *testing.T) {
+	page := "<a href=\"items\">\n<a href=\"items/{{ .ID }}\" title=\"/nope\">\n<a href=\"https://x.org/nope\"><a href=\"#top\"><a href=\"mailto:a@b.c\">\n" +
+		"<link href=\"assets/x.css\">\n" +
+		"<b data-on:click=\"@post('items?x=1'); @get(`items/${$id}`)\" data-init=\"@get(&quot;items/{{ .ID }}&quot;)\">\n" +
+		"<b data-on:click=\"@delete('items/old?id={{ .ID }}')\">\n" +
+		"<b data-on:click=\"@patch('/abs')\" data-bs-x=\"@get('/nope')\">\n" +
+		"<a href=\"lost?a=1#b\">"
+	var asked []string
+	r := hrender.NewHTMLRender(fstest.MapFS{"pages/p.html": {Data: []byte(page)}}, true)
+	r.Use(dstar.New(dstar.Options{Routes: func(method, path string) bool {
+		asked = append(asked, method+" "+path)
+		return path != "items/old" && path != "lost"
+	}}))
+	err := r.Load()
+	want := []string{"GET items", "POST items", "DELETE items/old", "PATCH /abs", "GET lost"}
+	if !slices.Equal(asked, want) {
+		t.Errorf("asked %q, want %q", asked, want)
+	}
+	if err == nil || !strings.Contains(err.Error(), "pages/p:6: no route for DELETE items/old") || !strings.Contains(err.Error(), "pages/p:8: no route for GET lost") {
+		t.Errorf("got %v, want errors at pages/p:6 and pages/p:8", err)
+	}
+	if err := r.Load(); err == nil {
+		t.Error("the second load of the same templates passed")
 	}
 }

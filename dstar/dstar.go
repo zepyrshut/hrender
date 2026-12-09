@@ -23,6 +23,7 @@ package dstar
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
 	"log/slog"
@@ -42,6 +43,11 @@ type Options struct {
 	// Report receives each offending site ("pages/x:12") in warn mode. Nil
 	// means slog.Warn.
 	Report func(site string, err error)
+	// Routes, if set, is asked at load time about every literal URL of a
+	// Datastar action (@get('/x')…) and of an <a href>, with the query and
+	// fragment cut off; false is a load error naming file:line. The URL is
+	// passed as written, relative or not.
+	Routes func(method, path string) bool
 }
 
 type Plugin struct {
@@ -52,6 +58,7 @@ type Plugin struct {
 	lastFile string
 	lastSrc  string
 	sites    map[int]site
+	err      error
 }
 
 type site struct {
@@ -99,7 +106,15 @@ func (p *Plugin) Parsed(tree *parse.Tree, src string) error {
 	defer p.mu.Unlock()
 	if tree.ParseName != p.lastFile || src != p.lastSrc {
 		p.lastFile, p.lastSrc = tree.ParseName, src
-		p.sites = classify(tree.ParseName, src)
+		attrs := scanAttrs(src)
+		p.sites = classify(tree.ParseName, src, attrs)
+		p.err = nil
+		if p.opts.Routes != nil {
+			p.err = checkRoutes(p.opts.Routes, tree.ParseName, src, attrs)
+		}
+	}
+	if p.err != nil {
+		return p.err
 	}
 	if len(p.sites) > 0 && tree.Root != nil {
 		p.rewrite(tree.Root)
@@ -145,9 +160,9 @@ func str(s string, pos parse.Pos) *parse.StringNode {
 
 // classify maps the first-token offset of every action inside a Datastar
 // expression attribute to the escaper of its position.
-func classify(file, src string) map[int]site {
+func classify(file, src string, attrs []attr) map[int]site {
 	sites := map[int]site{}
-	for _, a := range scanAttrs(src) {
+	for _, a := range attrs {
 		k := kindOf(a)
 		if k == notDatastar || len(a.actions) == 0 {
 			continue
@@ -177,10 +192,55 @@ func classify(file, src string) map[int]site {
 			default:
 				fn = fnValue
 			}
-			sites[pos] = site{fn: fn, at: fmt.Sprintf("%s:%d", file, 1+strings.Count(src[:pos], "\n")), ctxt: ctxt}
+			sites[pos] = site{fn: fn, at: at(file, src, pos), ctxt: ctxt}
 		})
 	}
 	return sites
+}
+
+func at(file, src string, pos int) string {
+	return fmt.Sprintf("%s:%d", file, 1+strings.Count(src[:pos], "\n"))
+}
+
+var (
+	actionCall = regexp.MustCompile("@(get|post|put|patch|delete)\\(\\s*(['\"`])")
+	hasScheme  = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9+.-]*:`)
+)
+
+// checkRoutes asks routes about every literal URL of a Datastar action and of
+// an <a href>. A URL with a {{ }} in its path is skipped; one only in its
+// query is checked.
+func checkRoutes(routes func(method, path string) bool, file, src string, attrs []attr) error {
+	var errs []error
+	check := func(method, url string, pos int) {
+		path, _, _ := strings.Cut(url, "#")
+		path, _, _ = strings.Cut(path, "?")
+		if path != "" && strings.IndexByte(path, hole) < 0 && !routes(method, path) {
+			errs = append(errs, fmt.Errorf("%s: no route for %s %s", at(file, src, pos), method, path))
+		}
+	}
+	for _, a := range attrs {
+		if a.tag == "a" && a.name == "href" && !a.dynName &&
+			!hasScheme.MatchString(a.value) && !strings.HasPrefix(a.value, "//") {
+			check("GET", a.value, a.pos)
+		}
+		if k := kindOf(a); k != expr && k != on {
+			continue
+		}
+		for _, m := range actionCall.FindAllStringSubmatchIndex(a.value, -1) {
+			quote, rest := a.value[m[4]], a.value[m[1]:]
+			end := strings.IndexByte(rest, quote)
+			if end < 0 {
+				continue
+			}
+			url := rest[:end]
+			if quote == '`' && strings.Contains(url, "${") {
+				continue
+			}
+			check(strings.ToUpper(a.value[m[2]:m[3]]), url, a.pos)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 type kind int
