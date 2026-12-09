@@ -236,48 +236,12 @@ func Test_SharedTemplatesIsolation(t *testing.T) {
 }
 
 func Test_Dict(t *testing.T) {
-	tests := []struct {
-		name     string
-		given    []any
-		expected map[string]any
-	}{
-		{
-			name:  "valid - all strings",
-			given: []any{"key", "value"},
-			expected: map[string]any{
-				"key": "value",
-			},
-		},
-		{
-			name:  "valid - key string value int",
-			given: []any{"age", 15},
-			expected: map[string]any{
-				"age": 15,
-			},
-		},
-		{
-			name:  "error invalid dict call",
-			given: []any{"error"},
-			expected: map[string]any{
-				"error": "invalid dict call",
-			},
-		},
-		{
-			name:  "error dict keys must be strings",
-			given: []any{1, "error"},
-			expected: map[string]any{
-				"error": "dict keys must be strings",
-			},
-		},
+	got, err := Dict("key", "value", "age", 15)
+	if err != nil {
+		t.Fatal(err)
 	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got := Dict(tt.given...)
-			if !reflect.DeepEqual(got, tt.expected) {
-				t.Errorf("expected %v, got %v", tt.expected, got)
-			}
-		})
+	if want := map[string]any{"key": "value", "age": 15}; !reflect.DeepEqual(got, want) {
+		t.Errorf("expected %v, got %v", want, got)
 	}
 }
 

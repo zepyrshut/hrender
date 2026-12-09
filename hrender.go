@@ -6,8 +6,11 @@ import (
 	"html/template"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"net/http"
 	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"text/template/parse"
@@ -25,6 +28,7 @@ type (
 		baseTmpl    *template.Template
 		includeTmpl *template.Template
 		baseOnce    sync.Once
+		baseErr     error
 	}
 )
 
@@ -139,6 +143,9 @@ func (r *HRender) getTemplateInstance(pageName string, layoutName ...string) (*t
 		pageName += ".html"
 	}
 
+	if len(layoutName) > 1 {
+		return nil, fmt.Errorf("render %s: one layout at most, got %d", pageName, len(layoutName))
+	}
 	var layout string
 	if len(layoutName) > 0 && layoutName[0] != "" {
 		layout = layoutName[0]
@@ -276,12 +283,9 @@ func (r *HRender) buildTemplate(pageName, layoutName string) (*template.Template
 		return tmpl, nil
 	}
 
-	var initErr error
-	r.baseOnce.Do(func() {
-		initErr = r.loadBaseTemplate()
-	})
-	if initErr != nil {
-		return nil, fmt.Errorf("failed to load shared templates into base: %w", initErr)
+	r.baseOnce.Do(func() { r.baseErr = r.loadBaseTemplate() })
+	if r.baseErr != nil {
+		return nil, fmt.Errorf("failed to load shared templates into base: %w", r.baseErr)
 	}
 
 	// Cloning baseTmpl would deep-copy every shared tree into each cached page;
@@ -426,10 +430,9 @@ func (r *HRender) Include(name string, data any) (template.HTML, error) {
 	var err error
 
 	if r.enableCache {
-		r.baseOnce.Do(func() { _ = r.loadBaseTemplate() })
-
-		if r.includeTmpl == nil {
-			return "", fmt.Errorf("base template not initialized")
+		r.baseOnce.Do(func() { r.baseErr = r.loadBaseTemplate() })
+		if r.baseErr != nil {
+			return "", fmt.Errorf("failed to load shared templates into base: %w", r.baseErr)
 		}
 
 		err = r.includeTmpl.ExecuteTemplate(&buf, name, data)
@@ -475,45 +478,40 @@ func Merge(base any, overlays ...map[string]any) map[string]any {
 	return out
 }
 
-// Dict creates a map[string]any from a list of key-value pairs.
-// It expects an even number of arguments, where every odd argument is a string key
-// and the following argument is its value.
+// Dict creates a map[string]any from a list of key-value pairs, so a template can
+// pass several values to another one:
 //
-// This is particularly useful for passing multiple pieces of data to a sub-template
-// or fragment, as Go templates normally only accept a single pipeline argument.
+//	{{ template "fragments/input" dict "Label" "Username" "Value" .User.Name }}
 //
-// Usage in template:
-//
-//	{{ template "fragments/input" dict "Label" "Username" "Value" .User.Name "Type" "text" }}
-//
-// Returns:
-//   - A map[string]any containing the key-value pairs.
-//   - A map with an "error" key if the number of arguments is odd or a key is not a string.
-func Dict(values ...any) map[string]any {
+// An odd number of arguments or a key that is not a string is an error, which
+// stops the render instead of passing a half-built map.
+func Dict(values ...any) (map[string]any, error) {
 	if len(values)%2 != 0 {
-		return map[string]any{
-			"error": "invalid dict call",
-		}
+		return nil, fmt.Errorf("dict: odd number of arguments (%d)", len(values))
 	}
 	dict := make(map[string]any, len(values)/2)
 	for i := 0; i < len(values); i += 2 {
 		key, ok := values[i].(string)
 		if !ok {
-			return map[string]any{
-				"error": "dict keys must be strings",
-			}
+			return nil, fmt.Errorf("dict: key %v is %T, not a string", values[i], values[i])
 		}
 		dict[key] = values[i+1]
 	}
-	return dict
+	return dict, nil
 }
 
-func Attrs(m map[string]string) template.HTMLAttr {
+var attrName = regexp.MustCompile(`^[a-zA-Z_:@][a-zA-Z0-9_:.@-]*$`)
+
+// Attrs renders a map as HTML attributes, sorted by name, skipping empty values.
+func Attrs(m map[string]string) (template.HTMLAttr, error) {
 	var sb strings.Builder
-	for k, v := range m {
-		if v != "" {
-			sb.WriteString(fmt.Sprintf(` %s="%s"`, k, v))
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		if !attrName.MatchString(k) {
+			return "", fmt.Errorf("attrs: invalid attribute name %q", k)
+		}
+		if v := m[k]; v != "" {
+			fmt.Fprintf(&sb, ` %s="%s"`, k, template.HTMLEscapeString(v))
 		}
 	}
-	return template.HTMLAttr(sb.String())
+	return template.HTMLAttr(sb.String()), nil
 }
