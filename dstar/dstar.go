@@ -213,8 +213,8 @@ var (
 )
 
 // checkRoutes asks routes about every literal URL of a Datastar action and of
-// an <a href>. A URL with a {{ }} in its path is skipped; one only in its
-// query is checked.
+// an <a href>. A URL with a {{ }} in its path, or built by joining strings, is
+// skipped; one with a {{ }} only in its query is checked.
 func checkRoutes(routes func(method, path string) bool, file, src string, attrs []attr) error {
 	var errs []error
 	check := func(method, url string, pos int) {
@@ -239,7 +239,9 @@ func checkRoutes(routes func(method, path string) bool, file, src string, attrs 
 				continue
 			}
 			url := rest[:end]
-			if quote == '`' && strings.Contains(url, "${") {
+			// A literal joined with + or holding ${} is only the start of the URL.
+			joined := strings.HasPrefix(strings.TrimLeft(rest[end+1:], " \t\n"), "+")
+			if joined || quote == '`' && strings.Contains(url, "${") {
 				continue
 			}
 			check(strings.ToUpper(a.value[m[2]:m[3]]), url, a.pos)

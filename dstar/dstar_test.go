@@ -154,7 +154,8 @@ func Test_Routes(t *testing.T) {
 		"<b data-on:click=\"@post('items?x=1'); @get(`items/${$id}`)\" data-init=\"@get(&quot;items/{{ .ID }}&quot;)\">\n" +
 		"<b data-on:click=\"@delete('items/old?id={{ .ID }}')\">\n" +
 		"<b data-on:click=\"@patch('/abs')\" data-bs-x=\"@get('/nope')\">\n" +
-		"<a href=\"lost?a=1#b\">"
+		"<a href=\"lost?a=1#b\">\n" +
+		"<b data-on:click=\"@put('items/' + $id); @get('items/' +$id + '/x')\">"
 	var asked []string
 	r := hrender.NewHTMLRender(fstest.MapFS{"pages/p.html": {Data: []byte(page)}}, true)
 	r.Use(dstar.New(dstar.Options{Routes: func(method, path string) bool {
