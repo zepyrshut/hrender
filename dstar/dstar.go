@@ -28,6 +28,7 @@
 package dstar
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -107,8 +108,17 @@ func (p *Plugin) Funcs() template.FuncMap {
 // Signals writes v as JSON for a Datastar expression:
 // data-signals="{{ signals .Form }}".
 func Signals(v any) (template.JS, error) {
-	b, err := json.Marshal(v)
+	b, err := marshal(v)
 	return template.JS(b), err
+}
+
+// marshal is json.Marshal with \ written as \u005c. Datastar splits an
+// expression into statements with a regexp that reads \" as an escaped quote
+// even after another \, so "a\\" followed by a string with ; breaks it.
+// In JSON output every \ starts an escape, so a plain replace is safe.
+func marshal(v any) ([]byte, error) {
+	b, err := json.Marshal(v)
+	return bytes.ReplaceAll(b, []byte(`\\`), []byte(`\u005c`)), err
 }
 
 // Parsed appends the escaper of its position to every output action inside a
@@ -394,7 +404,7 @@ func (p *Plugin) value(at, ctxt string, v any) (any, error) {
 			return p.offend(at, v, fmt.Errorf("plain string %q in a Datastar expression: quote it or pass template.JS", v))
 		}
 	}
-	b, err := json.Marshal(v)
+	b, err := marshal(v)
 	if err != nil {
 		return p.offend(at, v, err)
 	}
@@ -429,16 +439,14 @@ func text(v any) string {
 	return fmt.Sprint(r.Interface())
 }
 
-// jsString escapes s for any JS string literal ('…', "…" or `…`). $ is
-// escaped so `…${…}` can't open a substitution; Datastar skips strings when
-// it rewrites $signals and @actions.
+// jsString escapes s for any JS string literal ('…', "…" or `…`), \ as
+// \u005c for the same reason as marshal. $ is escaped so `…${…}` can't open a
+// substitution; Datastar skips strings when it rewrites $signals and @actions.
 func jsString(s string) string {
 	var b strings.Builder
 	for _, r := range s {
 		switch {
-		case r == '\\':
-			b.WriteString(`\\`)
-		case r < 0x20 || strings.ContainsRune("'\"`$<>&", r) || r == '\u2028' || r == '\u2029':
+		case r < 0x20 || strings.ContainsRune("\\'\"`$<>&", r) || r == '\u2028' || r == '\u2029':
 			fmt.Fprintf(&b, `\u%04x`, r)
 		default:
 			b.WriteRune(r)

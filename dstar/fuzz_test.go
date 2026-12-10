@@ -1,11 +1,13 @@
 package dstar_test
 
 import (
+	"encoding/json"
 	"html"
 	"regexp"
 	"strings"
 	"testing"
 	"testing/fstest"
+	"unicode/utf8"
 
 	"github.com/zepyrshut/hrender"
 	"github.com/zepyrshut/hrender/dstar"
@@ -125,5 +127,60 @@ func Fuzz_Template(f *testing.F) {
 		}
 		_, _ = r.RenderS("p", data)
 		_ = p.UndeclaredSignals()
+	})
+}
+
+// Datastar v1.0.5 splits a data-signals, data-text… expression into statements
+// with this regexp before running it. It reads \" as an escaped quote even after
+// another \, so "a\\" and a later ";" make two statements and a syntax error.
+// Go's regexp picks alternatives as JS does.
+var datastarStatements = regexp.MustCompile(`(?:/(?:\\/|[^/])*/|"(?:\\"|[^"])*"|'(?:\\'|[^'])*'|` +
+	"`(?:\\\\`|[^`])*`" + `|\(\s*(?:(?:function)\s*\(\s*\)|(?:\(\s*\))\s*=>)\s*(?:\{[\s\S]*?\}|[^;){]*)\s*\)\s*\(\s*\)|[^;])+`)
+
+// Two strings in one expression stay one statement for Datastar and keep their
+// values, whatever they hold.
+func Fuzz_OneStatement(f *testing.F) {
+	f.Add(`pan\`, "a;b")
+	f.Add(`\`, "")
+	f.Add(`\`, `\";x=1;//`)
+	f.Add("a'b\"", "`${$x}`;")
+	type pair struct {
+		A string `json:"a"`
+		B string `json:"b"`
+	}
+	pages := []struct{ name, page string }{
+		{"signals function", `<b data-signals="{{ signals .P }}"></b>`},
+		{"JSON value", `<b data-signals="{{ .P }}"></b>`},
+		{"quoted strings", `<b data-text="['{{ .P.A }}', '{{ .P.B }}']"></b>`},
+	}
+	f.Fuzz(func(t *testing.T, a, b string) {
+		if !utf8.ValidString(a) || !utf8.ValidString(b) {
+			return // JSON writes invalid UTF-8 as U+FFFD
+		}
+		want := pair{a, b}
+		for _, p := range pages {
+			out, err := render(dstar.Options{Strict: true}, p.page, hrender.H{"P": want})
+			if err != nil {
+				t.Fatalf("%s: %v", p.name, err)
+			}
+			raw, _ := strings.CutSuffix(out[strings.IndexByte(out, '"')+1:], `"></b>`)
+			expr := html.UnescapeString(raw)
+			if n := len(datastarStatements.FindAllString(expr, -1)); n != 1 {
+				t.Fatalf("%s: Datastar splits %s into %d statements", p.name, expr, n)
+			}
+			var got pair
+			if strings.HasPrefix(expr, "[") {
+				var l []string
+				err = json.Unmarshal([]byte(strings.ReplaceAll(expr, "'", `"`)), &l)
+				if len(l) == 2 {
+					got = pair{l[0], l[1]}
+				}
+			} else {
+				err = json.Unmarshal([]byte(expr), &got)
+			}
+			if err != nil || got != want {
+				t.Fatalf("%s: %s reads back as %q, %v; want %q", p.name, expr, got, err, want)
+			}
+		}
 	})
 }
